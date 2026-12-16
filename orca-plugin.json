@@ -3,9 +3,9 @@
   "id": "agent-office",
   "name": "Agent Office",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Live animated 2D pixel art office visualizing all Orca bots and worktree agents with click-to-jump navigation.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.260"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -13,17 +13,37 @@
   "contributes": {
     "panels": [
       {
-        "id": "agent-office",
+        "id": "office",
         "title": "Agent Office",
-        "icon": "blocks",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
       }
     ]
   },
   "capabilities": [
     {
-      "kind": "storage:own"
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

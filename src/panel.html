@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Office</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="app" class="office-shell">
+      <header class="hud">
+        <div class="hud-top">
+          <div class="brand" title="Agent Office — Live Orca Bot &amp; Worktree Visualizer">
+            <span class="brand-icon" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <rect x="2" y="3" width="12" height="9" rx="1.5" stroke="currentColor" stroke-width="1.6" />
+                <rect x="5" y="6" width="2" height="2" fill="currentColor" />
+                <rect x="9" y="6" width="2" height="2" fill="currentColor" />
+                <path d="M8 1v2M5 14h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" />
+              </svg>
+            </span>
+            <span class="brand-title">Agent Office</span>
+          </div>
+
+          <div class="hud-actions">
+            <div class="segmented" role="tablist" aria-label="View mode">
+              <button
+                id="btn-view-office"
+                class="seg-btn active"
+                role="tab"
+                aria-selected="true"
+                title="Animated 2D Pixel Office"
+              >
+                Office
+              </button>
+              <button
+                id="btn-view-list"
+                class="seg-btn"
+                role="tab"
+                aria-selected="false"
+                title="Compact Roster List"
+              >
+                List
+              </button>
+            </div>
+            <button
+              id="btn-demo"
+              class="pill-btn"
+              aria-pressed="false"
+              title="Toggle Demo Preview with sample bots and workers"
+            >
+              Demo
+            </button>
+            <button id="btn-refresh" class="icon-btn" title="Refresh agents now" aria-label="Refresh">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55M13.5 2.5v2.75h-2.75"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="hud-stats" aria-live="polite">
+          <span class="stat-chip stat-working" title="Agents currently working">
+            <span class="dot dot-working"></span>
+            <strong id="count-working">0</strong>
+            <span class="stat-label">Working</span>
+          </span>
+          <span class="stat-chip stat-attention" id="chip-attention" title="Agents waiting for input or permission">
+            <span class="dot dot-attention"></span>
+            <strong id="count-attention">0</strong>
+            <span class="stat-label">Needs You</span>
+          </span>
+          <span class="stat-chip stat-idle" title="Idle or recently finished agents">
+            <span class="dot dot-idle"></span>
+            <strong id="count-idle">0</strong>
+            <span class="stat-label">Idle</span>
+          </span>
+        </div>
+
+        <div class="hud-filters" role="group" aria-label="Filter occupants">
+          <button class="filter-pill active" data-filter="all">
+            All <span class="filter-count" id="fcount-all">0</span>
+          </button>
+          <button class="filter-pill" data-filter="bots">
+            Bots <span class="filter-count" id="fcount-bots">0</span>
+          </button>
+          <button class="filter-pill" data-filter="workers">
+            Workers <span class="filter-count" id="fcount-workers">0</span>
+          </button>
+          <button class="filter-pill" data-filter="active">
+            Active <span class="filter-count" id="fcount-active">0</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="demo-banner" class="demo-banner hidden" role="status">
+        <span>DEMO PREVIEW — sample studio activity</span>
+        <button id="btn-exit-demo" class="link-btn">Exit Demo</button>
+      </div>
+
+      <main class="stage">
+        <div id="office-view" class="office-scroll">
+          <canvas id="office-canvas" aria-label="Animated 2D Pixel Art Agent Office"></canvas>
+
+          <div id="empty-overlay" class="empty-overlay hidden">
+            <div class="empty-card">
+              <div class="empty-title" id="empty-title">The studio is quiet</div>
+              <div class="empty-sub" id="empty-sub">
+                Open a Bot or Git worktree agent in Orca to see them move into the office.
+              </div>
+              <div class="empty-actions">
+                <button id="btn-empty-demo" class="primary-btn">Preview Demo Office</button>
+                <button id="btn-empty-refresh" class="secondary-btn">Refresh</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="list-view" class="list-view hidden" role="list" aria-label="Agent roster"></div>
+
+        <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+        <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+      </main>
+    </div>
+
+    <script type="module" src="./panel-app.js"></script>
+  </body>
+</html>
