@@ -20,6 +20,15 @@ declare module 'node:fs' {
 
 declare module 'node:fs/promises' {
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function readdir(path: string): Promise<string[]>
+}
+
+declare module 'node:sqlite' {
+  export class DatabaseSync {
+    constructor(path: string, options?: { readOnly?: boolean })
+    prepare(sql: string): { all(): Array<Record<string, unknown>> }
+    close(): void
+  }
 }
 
 declare module 'node:path' {

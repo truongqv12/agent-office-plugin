@@ -1,5 +1,6 @@
-// Pure honor board rules: who finished what, and the tokens Orca recorded for it. A token count is
-// shown only when Orca's session history has one; otherwise the figure stays null ("no data").
+// Pure honor board rules: who finished what, and the tokens recorded for it. A token count is shown
+// only when a session has a recorded count (Orca's history, or Antigravity's own usage records);
+// otherwise the figure stays null ("no data").
 import type { AgentTokenCoverage, HonorBoard, HonorEntry, HonorRank, TokenFigure } from './protocol'
 import type { BotWorkItem } from './orca-cli'
 import { normalizePath, type WorkspaceListRow } from './office-roster'
@@ -30,6 +31,8 @@ export type HonorInput = {
   sessionsSource: HonorBoard['sources']['sessions']
   /** Orca had more sessions than the board read. */
   sessionsTruncated: boolean
+  /** Where Antigravity token counts came from; see `HonorBoard.sources.antigravityTokens`. */
+  antigravitySource: HonorBoard['sources']['antigravityTokens']
   now: number
 }
 
@@ -233,6 +236,10 @@ export function buildHonorBoard(input: HonorInput): HonorBoard {
     ranking,
     coverage: [...coverageMap.values()].sort((a, b) => b.sessionsTotal - a.sessionsTotal),
     window: { sessions: sessions.length, since, truncated: input.sessionsTruncated },
-    sources: { sessions: input.sessionsSource, work: workItems ? 'cli' : 'unavailable' }
+    sources: {
+      sessions: input.sessionsSource,
+      work: workItems ? 'cli' : 'unavailable',
+      antigravityTokens: input.antigravitySource
+    }
   }
 }

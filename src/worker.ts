@@ -24,7 +24,7 @@ import {
   type CliRunner
 } from './orca-cli'
 import { buildHonorBoard, type AgentSession, type HonorBot } from './honor-board'
-
+import { createAntigravityTokenReader, type AntigravityTokenReader } from './antigravity-usage'
 export { mapAgentStateToActivity, mapWorkspaceStateToActivity } from './office-roster'
 
 const MAX_AGENT_QUERIES = 40
@@ -51,6 +51,7 @@ let disposables: Array<{ dispose(): void }> = []
 
 let cliRunner: CliRunner | null | undefined
 let botInfoReader: BotInfoReader = readBotJson
+let antigravityReader: AntigravityTokenReader | null = null
 const botInfoCache = new Map<string, { at: number; info: BotInfo | null | undefined }>()
 let linksCache: { at: number; map: Map<string, string> | null } | null = null
 let linksInFlight: Promise<Map<string, string> | null> | null = null
@@ -68,6 +69,11 @@ export function setCliRunner(runner: CliRunner | null | undefined): void {
   linksCache = null
   linksInFlight = null
   honorsCache = null
+}
+
+/** Replaces how Antigravity's own usage records are read; `undefined` restores the default. */
+export function setAntigravityTokenReader(reader: AntigravityTokenReader | undefined): void {
+  antigravityReader = reader ?? null
 }
 
 export function setBotInfoReader(reader: BotInfoReader | undefined): void {
@@ -325,6 +331,35 @@ async function fetchSessions(
   }
 }
 
+/**
+ * Orca records no tokens for Antigravity sessions; fill them from Antigravity's own usage records.
+ * Sessions Orca already counted keep Orca's number.
+ */
+async function fillAntigravityTokens(
+  orca: OrcaWorkerApi,
+  sessions: AgentSession[]
+): Promise<{ sessions: AgentSession[]; source: HonorBoard['sources']['antigravityTokens'] }> {
+  const missing = sessions.filter((s) => s.agent.toLowerCase() === 'antigravity' && !(s.totalTokens > 0))
+  if (missing.length === 0) return { sessions, source: 'not_needed' }
+  const reader =
+    antigravityReader ?? createAntigravityTokenReader(process.env.ORCA_USER_DATA_PATH, (msg) => orca.log(msg))
+  let tokens: Map<string, number> | null = null
+  try {
+    tokens = await reader(missing.map((s) => s.sessionId))
+  } catch (err) {
+    orca.log(`Antigravity usage read failed: ${String(err)}`)
+  }
+  if (!tokens) return { sessions, source: 'unavailable' }
+  const found = tokens
+  return {
+    sessions: sessions.map((s) => {
+      const n = found.get(s.sessionId)
+      return n && !(s.totalTokens > 0) ? { ...s, totalTokens: n } : s
+    }),
+    source: 'local_db'
+  }
+}
+
 export async function buildHonors(orca: OrcaWorkerApi): Promise<HonorBoard> {
   const { workspaces } = await listAllWorkspaces(orca)
   const [botInfo, links] = await Promise.all([loadBotInfo(workspaces), refreshLinks()])
@@ -364,7 +399,8 @@ export async function buildHonors(orca: OrcaWorkerApi): Promise<HonorBoard> {
     if (!anyOk && bots.length > 0) workItems = null
   }
 
-  const { sessions, truncated, source } = await fetchSessions(orca)
+  const fetched = await fetchSessions(orca)
+  const { sessions, source: antigravitySource } = await fillAntigravityTokens(orca, fetched.sessions)
 
   return buildHonorBoard({
     workspaces,
@@ -372,8 +408,9 @@ export async function buildHonors(orca: OrcaWorkerApi): Promise<HonorBoard> {
     workerBots: links,
     workItems,
     sessions,
-    sessionsSource: source,
-    sessionsTruncated: truncated,
+    sessionsSource: fetched.source,
+    sessionsTruncated: fetched.truncated,
+    antigravitySource,
     now: Date.now()
   })
 }

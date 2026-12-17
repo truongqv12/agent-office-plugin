@@ -133,6 +133,11 @@ export interface HonorBoard {
     sessions: 'ok' | 'unavailable' | 'not_permitted'
     /** Bot work items from the Orca CLI (`orca bot work list`). */
     work: 'cli' | 'unavailable'
+    /**
+     * Antigravity sessions, for which Orca records no tokens: `local_db` (read from Antigravity's own
+     * conversation databases), `unavailable` (those could not be read) or `not_needed`.
+     */
+    antigravityTokens: 'local_db' | 'unavailable' | 'not_needed'
   }
 }
 
@@ -142,7 +147,7 @@ declare module 'orca' {
     'office.snapshot': { input: { force?: boolean } | undefined; output: OfficeSnapshot }
     /** Focuses a specific agent terminal or opens its workspace in Orca. */
     'office.focus': { input: OfficeFocusInput; output: OfficeFocusResult }
-    /** Finished work and token use per bot and worker, from Orca's own records only. */
+    /** Finished work and token use per bot and worker, from Orca's and Antigravity's own records only. */
     'office.honors': { input: { force?: boolean } | undefined; output: HonorBoard }
   }
   interface PluginPanelEvents {

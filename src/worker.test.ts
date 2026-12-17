@@ -1,11 +1,13 @@
 // Agent Office worker tests: one character per bot, workers only while they run and seated with
 // the bot that dispatched them, seats that ignore focus and survive restarts, the honor board's
-// token figures (a number only when Orca recorded one), click-to-focus and coalesced live updates.
+// token figures (a number only when Orca or Antigravity recorded one), click-to-focus and coalesced
+// live updates.
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import type { HonorBoard, OfficeSnapshot } from './protocol'
 import { assignSeats } from './office-roster'
 import { buildHonorBoard, matchSession, type AgentSession } from './honor-board'
+import { decodeGenerationUsage, generationTotal } from './antigravity-usage'
 
 type Ws = {
   id: string
@@ -92,12 +94,14 @@ function officeHost(focused: string, overrides: Record<string, unknown> = {}, st
 function useFixtures(work?: Record<string, unknown[]>) {
   main.setCliRunner(fakeCli(work))
   main.setBotInfoReader(async (path) => BOTS[path.replace(/\\/g, '/')] ?? undefined)
+  main.setAntigravityTokenReader(async () => new Map())
 }
 
 afterEach(() => {
   main.setRefreshDebounceMs(250)
   main.setCliRunner(null)
   main.setBotInfoReader(undefined)
+  main.setAntigravityTokenReader(undefined)
 })
 
 test('one character per real bot; group chats and finished workers stay out', async () => {
@@ -201,6 +205,20 @@ test('without the Orca CLI, workers still show but in project pods', async () =>
   await worker.deactivate()
 })
 
+const session = (id: string, workspaceId: string | null, title: string, agentName: string, tokens: number, at: number) => ({
+  sessionId: id,
+  agent: agentName,
+  title,
+  workspaceId,
+  hostId: 'local',
+  branch: null,
+  createdAt: at,
+  updatedAt: at + 100,
+  messageCount: 4,
+  totalTokens: tokens,
+  running: false
+})
+
 test('honor board: token counts only where Orca recorded them', async () => {
   useFixtures({
     QA: [
@@ -208,19 +226,6 @@ test('honor board: token counts only where Orca recorded them', async () => {
       { id: 'w2', title: 'Still going', agent: 'antigravity', state: 'working', workspace: 'qa-audit', startedAt: 2000, pr: null }
     ],
     DEV: [{ id: 'w3', title: 'Fix old bug', agent: 'claude', state: 'completed', workspace: 'old-fix', startedAt: 3000, pr: { number: 7, url: 'https://example.test/pr/7' } }]
-  })
-  const session = (id: string, workspaceId: string | null, title: string, agentName: string, tokens: number, at: number) => ({
-    sessionId: id,
-    agent: agentName,
-    title,
-    workspaceId,
-    hostId: 'local',
-    branch: null,
-    createdAt: at,
-    updatedAt: at + 100,
-    messageCount: 4,
-    totalTokens: tokens,
-    running: false
   })
   const host = officeHost('folder:dev', {
     'agent.listSessions': {
@@ -238,6 +243,7 @@ test('honor board: token counts only where Orca recorded them', async () => {
 
   assert.equal(board.sources.sessions, 'ok')
   assert.equal(board.sources.work, 'cli')
+  assert.equal(board.sources.antigravityTokens, 'local_db')
   assert.equal(board.window.truncated, true)
   // One call for the whole window, not one per workspace.
   assert.equal(host.callsOf('agent.listSessions').length, 1)
@@ -303,10 +309,81 @@ test('a work item matches its session by title, else by start time in the same w
     sessions: [],
     sessionsSource: 'ok',
     sessionsTruncated: false,
+    antigravitySource: 'not_needed',
     now: 1
   })
   assert.deepEqual(empty.ranking, [])
   assert.equal(empty.sources.work, 'unavailable')
+})
+
+test('Antigravity tokens come from its own usage records when Orca has none', async () => {
+  useFixtures({
+    QA: [{ id: 'w1', title: 'Audit login flow...', agent: 'antigravity', state: 'completed', workspace: 'qa-audit', startedAt: 1000, pr: null }]
+  })
+  const asked: string[][] = []
+  main.setAntigravityTokenReader(async (ids) => {
+    asked.push(ids)
+    return new Map([['s1', 45_000]])
+  })
+  const host = officeHost('folder:dev', {
+    'agent.listSessions': {
+      sessions: [
+        session('s1', 'wt:qa-audit', 'Audit login flow and report', 'antigravity', 0, 1000),
+        session('s5', 'folder:qa', 'qa chat', 'antigravity', 0, 800),
+        session('s6', 'folder:qa', 'qa chat counted by Orca', 'antigravity', 9_000, 700),
+        session('s2', null, 'Fix old bug', 'claude', 0, 3000)
+      ],
+      truncated: false
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const board = (await worker.request('office.honors')) as HonorBoard
+
+  // Only Antigravity sessions Orca left at zero are looked up; Orca's own counts are kept.
+  assert.deepEqual(asked, [['s1', 's5']])
+  assert.equal(board.sources.antigravityTokens, 'local_db')
+  assert.equal(board.entries.find((e) => e.id === 'work:w1')?.token.tokens, 45_000)
+  assert.equal(board.ranking.find((r) => r.key === 'bot:bot-qa')?.token.tokens, 54_000)
+  const coverage = Object.fromEntries(board.coverage.map((c) => [c.agent, `${c.sessionsWithData}/${c.sessionsTotal}`]))
+  assert.deepEqual(coverage, { antigravity: '2/3', claude: '0/1' })
+  await worker.deactivate()
+})
+
+test('Antigravity tokens stay "no data" when its records cannot be read', async () => {
+  useFixtures()
+  main.setAntigravityTokenReader(async () => null)
+  const host = officeHost('folder:dev', {
+    'agent.listSessions': { sessions: [session('s1', 'wt:qa-audit', 'Audit', 'antigravity', 0, 1000)], truncated: false }
+  })
+  const worker = await mountWorker(main, { host })
+  const board = (await worker.request('office.honors')) as HonorBoard
+  assert.equal(board.sources.antigravityTokens, 'unavailable')
+  for (const r of board.ranking) assert.equal(r.token.tokens, null)
+  await worker.deactivate()
+})
+
+/** Protobuf encoding helpers for a hand-built `gen_metadata` row. */
+function varintBytes(n: number): number[] {
+  const out: number[] = []
+  while (n >= 0x80) {
+    out.push((n % 0x80) | 0x80)
+    n = Math.floor(n / 0x80)
+  }
+  out.push(n)
+  return out
+}
+const pbInt = (field: number, n: number) => [...varintBytes(field * 8), ...varintBytes(n)]
+const pbMsg = (field: number, body: number[]) => [...varintBytes(field * 8 + 2), ...varintBytes(body.length), ...body]
+
+test('decodes one Antigravity model call: uncached input + output + cache read', () => {
+  const usage = [...pbInt(1, 1525), ...pbInt(2, 2871), ...pbInt(3, 315), ...pbInt(5, 33_493), ...pbInt(6, 24), ...pbInt(9, 128), ...pbInt(10, 187)]
+  const meta = [...pbMsg(2, [0x61, 0x62]), 0x1d, 1, 2, 3, 4, ...pbMsg(4, usage), ...pbInt(7, 3_000_000_000)]
+  const row = new Uint8Array([...pbMsg(1, meta), ...pbMsg(3, [0x7a])])
+  const decoded = decodeGenerationUsage(row)
+  assert.deepEqual(decoded, { input: 2871, output: 315, cacheRead: 33_493 })
+  assert.equal(generationTotal(decoded!), 36_679)
+  assert.equal(decodeGenerationUsage(new Uint8Array(pbMsg(1, pbInt(2, 5)))), null)
+  assert.equal(decodeGenerationUsage(new Uint8Array([0x0a, 0x50, 1])), null)
 })
 
 test('office.focus prefers terminal.focus and falls back to workspace.open', async () => {

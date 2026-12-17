@@ -1,5 +1,6 @@
-// Honor board view: ranking, recently finished work and token coverage. Shows only what Orca
-// recorded; a missing token count reads "không có số liệu" with the reason, never an estimate.
+// Honor board view: ranking, recently finished work and token coverage. Shows only recorded counts
+// (Orca's history, Antigravity's own usage records); a missing count reads "không có số liệu" with
+// the reason, never an estimate.
 
 const KIND_LABEL = { bot: 'Bot', worker: 'Worker', workspace: 'Workspace' }
 
@@ -13,8 +14,8 @@ export function formatTokens(n) {
 /** Token text for a figure: the recorded number, or "không có số liệu" and why. */
 export function tokenText(fig, agent) {
   if (fig.tokens === null) {
-    if ((agent || '').toLowerCase() === 'antigravity') return { main: 'không có số liệu', note: 'Antigravity không ghi token' }
     if (fig.sessionsTotal === 0) return { main: 'không có số liệu', note: 'không tìm thấy phiên' }
+    if ((agent || '').toLowerCase() === 'antigravity') return { main: 'không có số liệu', note: 'không có file usage của Antigravity' }
     return { main: 'không có số liệu', note: 'Orca không ghi token cho phiên này' }
   }
   const note = fig.sessionsWithData < fig.sessionsTotal ? `${fig.sessionsWithData}/${fig.sessionsTotal} phiên có số liệu` : ''
@@ -133,6 +134,11 @@ export function renderHonors(root, model) {
     notes.append(el('div', 'hn-warn', 'Chưa cấp quyền history:read nên không đọc được token. Cập nhật plugin và chấp thuận quyền này.'))
   } else if (board.sources.sessions === 'unavailable') {
     notes.append(el('div', 'hn-warn', 'Orca này chưa có agent.listSessions nên không có số liệu token.'))
+  }
+  if (board.sources.antigravityTokens === 'local_db') {
+    notes.append(el('div', null, 'Orca không ghi token cho Antigravity; số của Antigravity đọc từ file hội thoại của chính nó (agy-sessions), gồm cả token đọc từ cache như cách Orca tính Claude.'))
+  } else if (board.sources.antigravityTokens === 'unavailable') {
+    notes.append(el('div', 'hn-warn', 'Không đọc được file hội thoại Antigravity (agy-sessions) nên phiên Antigravity không có số liệu.'))
   }
   if (board.sources.work === 'unavailable') {
     notes.append(el('div', 'hn-warn', 'Không đọc được việc của bot qua Orca CLI; chỉ hiện phiên đã kết thúc.'))
