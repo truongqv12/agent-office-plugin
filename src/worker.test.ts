@@ -97,6 +97,9 @@ function useFixtures(work?: Record<string, unknown[]>) {
   main.setAntigravityTokenReader(async () => new Map())
 }
 
+// Kanban polling has its own tests; here it stays off so only office pushes are seen.
+main.setKanbanPollMs(0)
+
 afterEach(() => {
   main.setRefreshDebounceMs(250)
   main.setCliRunner(null)
