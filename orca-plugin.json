@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-office",
   "name": "Agent Office",
-  "version": "0.1.0",
-  "description": "Live animated 2D pixel art office visualizing all Orca bots and worktree agents with click-to-jump navigation.",
+  "version": "0.2.0",
+  "description": "Live 2D pixel art office for Orca: one character per bot, workers at their bot desk while they run, and an honor board of finished work with recorded token use.",
   "engines": {
     "orca": ">=1.4.260"
   },
@@ -44,6 +44,12 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "storage:own"
     }
   ]
 }

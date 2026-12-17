@@ -1,47 +1,45 @@
-// Agent Office worker: discovers all Orca bots and worktree agents, handles focus navigation,
-// and broadcasts debounced live snapshots when workspaces or agent states change.
+// Agent Office worker: builds a deduplicated office roster (one character per bot, one per running
+// worker), keeps seats stable by identity, serves the honor board, handles click-to-focus, and
+// broadcasts debounced live snapshots when workspaces or agent states change.
 import type { OrcaWorkerApi } from 'orca/worker'
-import type {
-  OccupantActivity,
-  OccupantKind,
-  OccupantRawState,
-  OfficeCounts,
-  OfficeFocusInput,
-  OfficeFocusResult,
-  OfficeOccupant,
-  OfficeSnapshot
-} from './protocol'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { HonorBoard, OfficeFocusInput, OfficeFocusResult, OfficeSnapshot } from './protocol'
+import {
+  botHomeSlug,
+  buildRoster,
+  isBotWorkspace,
+  shouldQueryAgents,
+  type AgentListRow,
+  type BotInfo,
+  type SeatRegistry,
+  type WorkspaceListRow
+} from './office-roster'
+import {
+  createCliRunner,
+  fetchBotWork,
+  fetchWorktreeLinks,
+  workerBotsByPath,
+  type BotWorkItem,
+  type CliRunner
+} from './orca-cli'
+import { buildHonorBoard, type AgentSession, type HonorBot } from './honor-board'
 
-const MAX_AGENT_QUERIES = 24
-const AGENT_QUERY_BATCH_SIZE = 6
+export { mapAgentStateToActivity, mapWorkspaceStateToActivity } from './office-roster'
+
+const MAX_AGENT_QUERIES = 40
+const AGENT_QUERY_BATCH_SIZE = 8
 const DEFAULT_REFRESH_DEBOUNCE_MS = 250
+const LINKS_TTL_MS = 20_000
+const LINKS_FIRST_WAIT_MS = 4_000
+const BOT_INFO_TTL_MS = 5 * 60_000
+const HONORS_TTL_MS = 60_000
+/** Most sessions `agent.listSessions` returns in one call; reading per workspace is far slower. */
+const SESSION_WINDOW = 200
+const CLI_CONCURRENCY = 3
+const SEATS_STORAGE_KEY = 'agentOffice.seats.v1'
 
-type WorkspaceListRow = {
-  id: string
-  kind: 'worktree' | 'folder'
-  name: string
-  project?: string | null
-  projectId?: string | null
-  path: string
-  branch: string | null
-  hostId: string | null
-  status?: {
-    state: 'working' | 'permission' | 'done' | 'active' | 'inactive'
-    unread: boolean
-    terminalCount: number
-    lastActivityAt: number | null
-  }
-}
-
-type AgentListRow = {
-  terminalId: string | null
-  title: string | null
-  agent: string | null
-  state: 'working' | 'blocked' | 'waiting' | 'done'
-  stateStartedAt: number
-  sessionId?: string | null
-  task?: { title: string } | null
-}
+export type BotInfoReader = (botHomePath: string) => Promise<BotInfo | null | undefined>
 
 let activeOrca: OrcaWorkerApi | null = null
 let cachedFocusedWorkspaceId: string | null = null
@@ -51,84 +49,137 @@ let refreshInFlight: Promise<void> | null = null
 let refreshQueued = false
 let disposables: Array<{ dispose(): void }> = []
 
+let cliRunner: CliRunner | null | undefined
+let botInfoReader: BotInfoReader = readBotJson
+const botInfoCache = new Map<string, { at: number; info: BotInfo | null | undefined }>()
+let linksCache: { at: number; map: Map<string, string> | null } | null = null
+let linksInFlight: Promise<Map<string, string> | null> | null = null
+let seats: SeatRegistry | null = null
+let honorsCache: { at: number; board: HonorBoard } | null = null
+let honorsInFlight: Promise<HonorBoard> | null = null
+
 export function setRefreshDebounceMs(ms: number): void {
   refreshDebounceMs = Math.max(0, ms)
 }
 
-export function mapAgentStateToActivity(state: AgentListRow['state']): OccupantActivity {
-  if (state === 'working') return 'working'
-  if (state === 'blocked' || state === 'waiting') return 'attention'
-  return 'idle'
+/** Tests pass a fake CLI (or null for "no CLI"); undefined restores the real one. */
+export function setCliRunner(runner: CliRunner | null | undefined): void {
+  cliRunner = runner
+  linksCache = null
+  linksInFlight = null
+  honorsCache = null
 }
 
-export function mapWorkspaceStateToActivity(
-  state: NonNullable<WorkspaceListRow['status']>['state'] | undefined
-): OccupantActivity {
-  if (state === 'working') return 'working'
-  if (state === 'permission') return 'attention'
-  return 'idle'
+export function setBotInfoReader(reader: BotInfoReader | undefined): void {
+  botInfoReader = reader ?? readBotJson
+  botInfoCache.clear()
 }
 
-function classifyWorkspaceKind(ws: WorkspaceListRow): OccupantKind {
-  return ws.kind === 'folder' ? 'bot' : 'worker'
+function cli(): CliRunner | null {
+  if (cliRunner === undefined) cliRunner = createCliRunner()
+  return cliRunner
 }
 
-function workspaceQueryPriority(ws: WorkspaceListRow, focusedId: string | null): number {
-  const st = ws.status?.state
-  if (st === 'permission') return 0
-  if (st === 'working') return 1
-  if (ws.id === focusedId) return 2
-  if (ws.status?.unread) return 3
-  if ((ws.status?.terminalCount ?? 0) > 0) return 4
-  if (st === 'done' || st === 'active') return 5
-  return 6
-}
-
-function shouldQueryWorkspaceAgents(ws: WorkspaceListRow, focusedId: string | null): boolean {
-  if (ws.id === focusedId) return true
-  if (!ws.status) return true
-  if (ws.status.terminalCount > 0) return true
-  if (ws.status.unread) return true
-  return ws.status.state !== 'inactive'
-}
-
-function activitySortRank(activity: OccupantActivity): number {
-  if (activity === 'attention') return 0
-  if (activity === 'working') return 1
-  return 2
-}
-
-function sortOccupants(occupants: OfficeOccupant[]): OfficeOccupant[] {
-  return [...occupants].sort((a, b) => {
-    const actDiff = activitySortRank(a.activity) - activitySortRank(b.activity)
-    if (actDiff !== 0) return actDiff
-    if (a.kind !== b.kind) return a.kind === 'bot' ? -1 : 1
-    const nameDiff = a.name.localeCompare(b.name)
-    if (nameDiff !== 0) return nameDiff
-    return a.id.localeCompare(b.id)
-  })
-}
-
-function computeCounts(occupants: OfficeOccupant[]): OfficeCounts {
-  let bots = 0
-  let workers = 0
-  let working = 0
-  let attention = 0
-  let idle = 0
-  for (const occ of occupants) {
-    if (occ.kind === 'bot') bots += 1
-    else workers += 1
-    if (occ.activity === 'working') working += 1
-    else if (occ.activity === 'attention') attention += 1
-    else idle += 1
+/** null: the folder has no bot.json (a group chat). undefined: unknown (unreadable). */
+async function readBotJson(botHomePath: string): Promise<BotInfo | null | undefined> {
+  try {
+    const raw = JSON.parse(await readFile(join(botHomePath, 'bot.json'), 'utf8')) as Record<string, unknown>
+    const id = typeof raw.id === 'string' ? raw.id : ''
+    const name = typeof raw.name === 'string' ? raw.name : ''
+    if (!id || !name) return undefined
+    return { id, name, agent: typeof raw.agent === 'string' ? raw.agent : null }
+  } catch (err) {
+    return (err as { code?: string } | null)?.code === 'ENOENT' ? null : undefined
   }
-  return {
-    total: occupants.length,
-    bots,
-    workers,
-    working,
-    attention,
-    idle
+}
+
+async function loadBotInfo(workspaces: WorkspaceListRow[]): Promise<Map<string, BotInfo | null>> {
+  const result = new Map<string, BotInfo | null>()
+  const now = Date.now()
+  await Promise.all(
+    workspaces.map(async (ws) => {
+      if (!botHomeSlug(ws)) return
+      // Only this machine's folders can be read; other hosts fall back to the folder name.
+      if (ws.hostId && ws.hostId !== 'local') return
+      const cached = botInfoCache.get(ws.path)
+      let info = cached && now - cached.at < BOT_INFO_TTL_MS ? cached.info : undefined
+      if (!cached || now - cached.at >= BOT_INFO_TTL_MS) {
+        info = await botInfoReader(ws.path)
+        botInfoCache.set(ws.path, { at: now, info })
+      }
+      if (info !== undefined) result.set(ws.id, info)
+    })
+  )
+  return result
+}
+
+async function refreshLinks(): Promise<Map<string, string> | null> {
+  const run = cli()
+  if (!run) return null
+  if (linksInFlight) return linksInFlight
+  linksInFlight = (async () => {
+    try {
+      const map = workerBotsByPath(await fetchWorktreeLinks(run))
+      linksCache = { at: Date.now(), map }
+      return map
+    } catch (err) {
+      activeOrca?.log(`orca worktree ps failed; worker -> bot links unknown: ${String(err)}`)
+      linksCache = { at: Date.now(), map: linksCache?.map ?? null }
+      return linksCache.map
+    } finally {
+      linksInFlight = null
+    }
+  })()
+  return linksInFlight
+}
+
+/** Serve cached links at once; refresh in the background when stale. The first call waits briefly. */
+async function workerBotLinks(): Promise<Map<string, string> | null> {
+  if (!cli()) return null
+  if (!linksCache) {
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), LINKS_FIRST_WAIT_MS))
+    return Promise.race([refreshLinks(), timeout])
+  }
+  if (Date.now() - linksCache.at > LINKS_TTL_MS) {
+    const before = linksCache.map
+    void refreshLinks().then((after) => {
+      if (activeOrca && !sameLinks(before, after)) scheduleSnapshotBroadcast(activeOrca)
+    })
+  }
+  return linksCache.map
+}
+
+function sameLinks(a: Map<string, string> | null, b: Map<string, string> | null): boolean {
+  if (!a || !b) return a === b
+  if (a.size !== b.size) return false
+  for (const [k, v] of a) if (b.get(k) !== v) return false
+  return true
+}
+
+async function loadSeats(orca: OrcaWorkerApi): Promise<SeatRegistry> {
+  if (seats) return seats
+  let stored: unknown = null
+  try {
+    stored = await orca.storage.get(SEATS_STORAGE_KEY)
+  } catch {
+    // Without storage, seats stay stable for this worker's lifetime only.
+  }
+  const s = stored as Partial<SeatRegistry> | null
+  seats = {
+    bots: s?.bots && typeof s.bots === 'object' ? (s.bots as Record<string, number>) : {},
+    workers: {}
+  }
+  return seats
+}
+
+async function saveSeats(orca: OrcaWorkerApi, next: SeatRegistry): Promise<void> {
+  const changed = JSON.stringify(seats?.bots ?? {}) !== JSON.stringify(next.bots)
+  seats = next
+  if (!changed) return
+  try {
+    await orca.storage.set(SEATS_STORAGE_KEY, { bots: next.bots })
+  } catch (err) {
+    orca.log(`Could not save seats: ${String(err)}`)
   }
 }
 
@@ -149,8 +200,7 @@ async function listAllWorkspaces(
   if (!orca.host.has('workspace.list')) {
     return { workspaces: [], truncated: false }
   }
-  const supportsStatus = orca.api.minor >= 7
-  if (supportsStatus) {
+  if (orca.api.minor >= 7) {
     try {
       const res = await orca.host.call('workspace.list', { includeStatus: true })
       return {
@@ -177,29 +227,23 @@ async function fetchAgentsForWorkspaces(
   const result = new Map<string, AgentListRow[]>()
   if (!orca.host.has('agents.list')) return result
 
-  // Host API < 1.10 only supports listing agents in the currently focused workspace.
+  // Host API < 1.10 only lists agents in the focused workspace.
   if (orca.api.minor < 10) {
     if (!focusedId) return result
     try {
       const res = await orca.host.call('agents.list')
-      if (res.agents?.length) {
-        result.set(focusedId, res.agents)
-      }
+      if (res.agents?.length) result.set(focusedId, res.agents)
     } catch {
       // Ignore transient errors.
     }
     return result
   }
 
+  // The query set depends on workspace status only, sorted by id: switching the focused session
+  // must not change who is in the office.
   const candidates = workspaces
-    .filter((ws) => shouldQueryWorkspaceAgents(ws, focusedId))
-    .sort((a, b) => {
-      const prioDiff = workspaceQueryPriority(a, focusedId) - workspaceQueryPriority(b, focusedId)
-      if (prioDiff !== 0) return prioDiff
-      const aTime = a.status?.lastActivityAt ?? 0
-      const bTime = b.status?.lastActivityAt ?? 0
-      return bTime - aTime
-    })
+    .filter(shouldQueryAgents)
+    .sort((a, b) => a.id.localeCompare(b.id))
     .slice(0, MAX_AGENT_QUERIES)
 
   for (let i = 0; i < candidates.length; i += AGENT_QUERY_BATCH_SIZE) {
@@ -216,103 +260,136 @@ async function fetchAgentsForWorkspaces(
       }
     }
   }
-
   return result
 }
 
-function normalizeWorkspaceOccupants(
-  ws: WorkspaceListRow,
-  agents: AgentListRow[] | undefined,
-  focusedId: string | null
-): OfficeOccupant[] {
-  const kind = classifyWorkspaceKind(ws)
-  const isFocused = focusedId !== null && ws.id === focusedId
-  const unread = Boolean(ws.status?.unread)
-  const terminalCount = ws.status?.terminalCount ?? (agents ? agents.length : 0)
+export async function buildOfficeSnapshot(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
+  const [focusedWorkspaceId, { workspaces, truncated }, links, seatRegistry] = await Promise.all([
+    readFocusedWorkspaceId(orca),
+    listAllWorkspaces(orca),
+    workerBotLinks(),
+    loadSeats(orca)
+  ])
+  const [agentsByWorkspace, botInfo] = await Promise.all([
+    fetchAgentsForWorkspaces(orca, workspaces, focusedWorkspaceId),
+    loadBotInfo(workspaces)
+  ])
 
-  if (agents && agents.length > 0) {
-    const multiple = agents.length > 1
-    return agents.map((agent, index) => {
-      const cleanTitle = agent.title?.trim() || null
-      const taskTitle =
-        agent.task?.title?.trim() || (cleanTitle && cleanTitle !== ws.name ? cleanTitle : null)
-      const displayName =
-        multiple && cleanTitle && cleanTitle !== ws.name
-          ? `${ws.name} · ${cleanTitle}`
-          : multiple && agent.agent
-            ? `${ws.name} (${agent.agent})`
-            : ws.name
+  const roster = buildRoster({
+    workspaces,
+    agentsByWorkspace,
+    botInfo,
+    workerBots: links,
+    focusedId: focusedWorkspaceId,
+    seats: seatRegistry
+  })
+  await saveSeats(orca, roster.seats)
 
-      return {
-        id: `${ws.id}::${agent.terminalId ?? index}`,
-        workspaceId: ws.id,
-        terminalId: agent.terminalId ?? null,
-        name: displayName,
-        kind,
-        project: ws.project ?? null,
-        branch: ws.branch ?? null,
-        agentKind: agent.agent ?? null,
-        activity: mapAgentStateToActivity(agent.state),
-        rawState: agent.state as OccupantRawState,
-        taskTitle,
-        unread,
-        sinceMs:
-          typeof agent.stateStartedAt === 'number' && agent.stateStartedAt > 0
-            ? agent.stateStartedAt
-            : (ws.status?.lastActivityAt ?? null),
-        isFocused,
-        terminalCount,
-        hostId: ws.hostId ?? null
-      }
+  return {
+    occupants: roster.occupants,
+    teams: roster.teams,
+    counts: roster.counts,
+    focusedWorkspaceId,
+    truncated,
+    links: links ? 'cli' : 'none',
+    generatedAt: Date.now()
+  }
+}
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next
+      next += 1
+      out[i] = await fn(items[i])
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
+/** Orca's most recent sessions across every workspace, newest first, in a single call. */
+async function fetchSessions(
+  orca: OrcaWorkerApi
+): Promise<{ sessions: AgentSession[]; truncated: boolean; source: HonorBoard['sources']['sessions'] }> {
+  if (!orca.host.has('agent.listSessions')) return { sessions: [], truncated: false, source: 'unavailable' }
+  try {
+    const res = await orca.host.call('agent.listSessions', { limit: SESSION_WINDOW })
+    return { sessions: res.sessions ?? [], truncated: Boolean(res.truncated), source: 'ok' }
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code
+    orca.log(`agent.listSessions failed: ${String(err)}`)
+    return { sessions: [], truncated: false, source: code === 'not_permitted' ? 'not_permitted' : 'unavailable' }
+  }
+}
+
+export async function buildHonors(orca: OrcaWorkerApi): Promise<HonorBoard> {
+  const { workspaces } = await listAllWorkspaces(orca)
+  const [botInfo, links] = await Promise.all([loadBotInfo(workspaces), refreshLinks()])
+
+  const bots: HonorBot[] = []
+  for (const ws of workspaces) {
+    if (!botHomeSlug(ws)) continue
+    const info = botInfo.get(ws.id)
+    if (!isBotWorkspace(ws, info)) continue
+    bots.push({
+      key: info?.id ? `bot:${info.id}` : `bot:${ws.id}`,
+      name: info?.name?.trim() || ws.name,
+      workspaceId: ws.id,
+      agent: info?.agent ?? null
     })
   }
 
-  const rawState: OccupantRawState = ws.status?.state ?? 'inactive'
-  return [
-    {
-      id: ws.id,
-      workspaceId: ws.id,
-      terminalId: null,
-      name: ws.name,
-      kind,
-      project: ws.project ?? null,
-      branch: ws.branch ?? null,
-      agentKind: null,
-      activity: mapWorkspaceStateToActivity(ws.status?.state),
-      rawState,
-      taskTitle: null,
-      unread,
-      sinceMs: ws.status?.lastActivityAt ?? null,
-      isFocused,
-      terminalCount,
-      hostId: ws.hostId ?? null
-    }
-  ]
+  let workItems: Map<string, BotWorkItem[]> | null = null
+  const run = cli()
+  if (run && links) {
+    workItems = new Map()
+    const results = await mapLimit(bots, CLI_CONCURRENCY, async (bot) => {
+      try {
+        return await fetchBotWork(run, bot.name)
+      } catch (err) {
+        orca.log(`orca bot work list failed for ${bot.name}: ${String(err)}`)
+        return null
+      }
+    })
+    let anyOk = false
+    bots.forEach((bot, i) => {
+      if (results[i]) {
+        anyOk = true
+        workItems?.set(bot.name, results[i] as BotWorkItem[])
+      }
+    })
+    if (!anyOk && bots.length > 0) workItems = null
+  }
+
+  const { sessions, truncated, source } = await fetchSessions(orca)
+
+  return buildHonorBoard({
+    workspaces,
+    bots,
+    workerBots: links,
+    workItems,
+    sessions,
+    sessionsSource: source,
+    sessionsTruncated: truncated,
+    now: Date.now()
+  })
 }
 
-export async function buildOfficeSnapshot(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
-  const [focusedWorkspaceId, { workspaces, truncated }] = await Promise.all([
-    readFocusedWorkspaceId(orca),
-    listAllWorkspaces(orca)
-  ])
-
-  const agentsByWorkspace = await fetchAgentsForWorkspaces(orca, workspaces, focusedWorkspaceId)
-
-  const occupants: OfficeOccupant[] = []
-  for (const ws of workspaces) {
-    occupants.push(
-      ...normalizeWorkspaceOccupants(ws, agentsByWorkspace.get(ws.id), focusedWorkspaceId)
-    )
-  }
-
-  const sorted = sortOccupants(occupants)
-  return {
-    occupants: sorted,
-    counts: computeCounts(sorted),
-    focusedWorkspaceId,
-    truncated,
-    generatedAt: Date.now()
-  }
+async function getHonors(orca: OrcaWorkerApi, force: boolean): Promise<HonorBoard> {
+  if (!force && honorsCache && Date.now() - honorsCache.at < HONORS_TTL_MS) return honorsCache.board
+  if (honorsInFlight) return honorsInFlight
+  honorsInFlight = buildHonors(orca)
+    .then((board) => {
+      honorsCache = { at: Date.now(), board }
+      return board
+    })
+    .finally(() => {
+      honorsInFlight = null
+    })
+  return honorsInFlight
 }
 
 async function handleFocus(
@@ -333,9 +410,7 @@ async function handleFocus(
         return { ok: true, method: 'terminal.focus' }
       }
     } catch (err) {
-      orca.log(
-        `terminal.focus failed for ${terminalId}, falling back to workspace.open: ${String(err)}`
-      )
+      orca.log(`terminal.focus failed for ${terminalId}, falling back to workspace.open: ${String(err)}`)
     }
   }
 
@@ -413,37 +488,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeOrca = orca
   cachedFocusedWorkspaceId = null
   refreshQueued = false
+  seats = null
+  honorsCache = null
   disposables = []
 
-  disposables.push(
-    orca.panels.handle('office.snapshot', async () => {
-      return buildOfficeSnapshot(orca)
-    })
-  )
-
-  disposables.push(
-    orca.panels.handle('office.focus', async (input) => {
-      return handleFocus(orca, input)
-    })
-  )
+  disposables.push(orca.panels.handle('office.snapshot', async () => buildOfficeSnapshot(orca)))
+  disposables.push(orca.panels.handle('office.focus', async (input) => handleFocus(orca, input)))
+  disposables.push(orca.panels.handle('office.honors', async (input) => getHonors(orca, Boolean(input?.force))))
 
   disposables.push(
     orca.events.on('agent.status.changed', () => {
+      honorsCache = null
       scheduleSnapshotBroadcast(orca)
     })
   )
 
-  disposables.push(
-    orca.events.on('workspace.created', () => {
-      scheduleSnapshotBroadcast(orca)
-    })
-  )
-
-  disposables.push(
-    orca.events.on('workspace.removed', () => {
-      scheduleSnapshotBroadcast(orca)
-    })
-  )
+  const onWorkspaceSetChanged = (): void => {
+    // A new or removed worktree can change which bot a worker belongs to.
+    if (linksCache) linksCache.at = 0
+    honorsCache = null
+    scheduleSnapshotBroadcast(orca)
+  }
+  disposables.push(orca.events.on('workspace.created', onWorkspaceSetChanged))
+  disposables.push(orca.events.on('workspace.removed', onWorkspaceSetChanged))
 
   disposables.push(
     orca.events.on('workspace.changed', (payload) => {

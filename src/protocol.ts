@@ -10,12 +10,20 @@ export type OccupantRawState =
   | 'active'
   | 'inactive'
 
+/** One character in the office: exactly one per real bot, and one per worker workspace while it runs. */
 export interface OfficeOccupant {
+  /** Stable identity: `bot:<bot id>` or `worker:<workspace id>`. Never derived from list order. */
   id: string
   workspaceId: string
   terminalId: string | null
   name: string
   kind: OccupantKind
+  /** Team (pod) the occupant sits in: its own bot's team, or a project team for unassigned workers. */
+  teamId: string
+  /** Desk slot inside the team pod: 0 is the bot desk, 1.. are worker desks. Stable while it stays. */
+  slot: number
+  /** Name of the bot that dispatched this worker, when Orca records it. */
+  ownerBot: string | null
   project: string | null
   branch: string | null
   agentKind: string | null
@@ -25,8 +33,20 @@ export interface OfficeOccupant {
   unread: boolean
   sinceMs: number | null
   isFocused: boolean
-  terminalCount: number
+  /** Agents in this workspace that are working or waiting on a person. */
+  liveAgents: number
   hostId: string | null
+}
+
+export interface OfficeTeam {
+  id: string
+  name: string
+  kind: 'bot' | 'project'
+  /** Pod position in the office; bot teams keep theirs across restarts. */
+  seat: number
+  agentKind: string | null
+  /** Workers that did not fit the pod's desks. */
+  overflow: number
 }
 
 export interface OfficeCounts {
@@ -36,13 +56,18 @@ export interface OfficeCounts {
   working: number
   attention: number
   idle: number
+  /** Worker workspaces left out because nothing runs in them any more. */
+  finishedHidden: number
 }
 
 export interface OfficeSnapshot {
   occupants: OfficeOccupant[]
+  teams: OfficeTeam[]
   counts: OfficeCounts
   focusedWorkspaceId: string | null
   truncated: boolean
+  /** Whether worker -> bot links came from Orca (`cli`) or are unknown (`none`). */
+  links: 'cli' | 'none'
   generatedAt: number
 }
 
@@ -57,12 +82,68 @@ export interface OfficeFocusResult {
   error?: string
 }
 
+/** Token figure: a number only when Orca recorded one; otherwise null with the reason. */
+export interface TokenFigure {
+  tokens: number | null
+  /** Sessions that had a recorded token count, out of the sessions counted. */
+  sessionsWithData: number
+  sessionsTotal: number
+}
+
+/** `workspace`: a workspace no bot dispatched (for example the owner's own checkout). */
+export type HonorKind = OccupantKind | 'workspace'
+
+export interface HonorEntry {
+  id: string
+  title: string
+  /** Who did the work: the worker workspace name, or the bot when it worked in its own chat. */
+  who: string
+  whoKind: HonorKind
+  bot: string | null
+  agent: string | null
+  at: number | null
+  pr: { number: number; url: string } | null
+  token: TokenFigure
+}
+
+export interface HonorRank {
+  key: string
+  name: string
+  kind: HonorKind
+  agent: string | null
+  done: number
+  token: TokenFigure
+}
+
+export interface AgentTokenCoverage {
+  agent: string
+  sessionsWithData: number
+  sessionsTotal: number
+}
+
+export interface HonorBoard {
+  generatedAt: number
+  entries: HonorEntry[]
+  ranking: HonorRank[]
+  coverage: AgentTokenCoverage[]
+  /** Session history the board read: Orca's most recent sessions, newest first. */
+  window: { sessions: number; since: number | null; truncated: boolean }
+  sources: {
+    /** `agent.listSessions`: `ok`, `unavailable` (older Orca) or `not_permitted` (history:read not approved). */
+    sessions: 'ok' | 'unavailable' | 'not_permitted'
+    /** Bot work items from the Orca CLI (`orca bot work list`). */
+    work: 'cli' | 'unavailable'
+  }
+}
+
 declare module 'orca' {
   interface PluginRequests {
-    /** Fetches the normalized list of all Orca bots and worktree agents. */
-    'office.snapshot': { input?: { force?: boolean }; output: OfficeSnapshot }
+    /** Fetches the deduplicated office roster: one character per bot, one per running worker. */
+    'office.snapshot': { input: { force?: boolean } | undefined; output: OfficeSnapshot }
     /** Focuses a specific agent terminal or opens its workspace in Orca. */
     'office.focus': { input: OfficeFocusInput; output: OfficeFocusResult }
+    /** Finished work and token use per bot and worker, from Orca's own records only. */
+    'office.honors': { input: { force?: boolean } | undefined; output: HonorBoard }
   }
   interface PluginPanelEvents {
     /** Pushed to open Agent Office panels after workspace or agent activity changes. */
