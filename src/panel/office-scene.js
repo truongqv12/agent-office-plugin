@@ -23,6 +23,108 @@ function truncateToWidth(c, text, maxW) {
   return `${s}…`
 }
 
+/** What a character's nameplate shows: its work state, or a break when it sits in the lounge or meeting room. */
+export function plateStatus(actor) {
+  if (actor.leaving) return 'done'
+  if (actor.destKey !== 'desk') return 'break'
+  return actor.occ.activity
+}
+
+/** Colours match the header chips: green working, amber waiting on you, grey idle. */
+const PLATE_STYLE = {
+  working: { fill: '#22c55e', hi: '#bbf7d0' },
+  attention: { fill: '#f59e0b', hi: '#fef3c7' },
+  idle: { fill: '#94a3b8', hi: '#e2e8f0' },
+  break: { fill: '#b7794a', hi: '#f5d0a9' },
+  done: { fill: '#38bdf8', hi: '#e0f2fe' }
+}
+
+function drawPlateIcon(c, status, x, y, t, seed) {
+  const r = (rx, ry, w, h) => c.fillRect(rx, ry, w, h)
+  c.fillStyle = '#ffffff'
+  if (status === 'working') {
+    // Three typing bars bouncing.
+    for (let i = 0; i < 3; i += 1) {
+      const h = 2 + ((Math.floor(t * 7 + seed * 5) + i * 2) % 4)
+      r(x + 1.5 + i * 2.2, y + 7 - h, 1.4, h)
+    }
+  } else if (status === 'attention') {
+    if (Math.floor(t * 3) % 2 === 0) {
+      r(x + 3.8, y + 1.5, 1.6, 3.8)
+      r(x + 3.8, y + 6, 1.6, 1.4)
+    }
+  } else if (status === 'idle') {
+    c.font = '700 7px ui-sans-serif, system-ui, "Segoe UI", sans-serif'
+    c.fillText('z', x + 2.6, y + 4.4 - Math.sin(t * 1.5 + seed) * 0.6)
+  } else if (status === 'break') {
+    // Coffee cup with a handle.
+    r(x + 2, y + 3, 4, 4)
+    r(x + 6, y + 4, 1.2, 2)
+    c.globalAlpha *= 0.7
+    r(x + 3, y + 1 - ((t * 2) % 1), 1, 1.2)
+    c.globalAlpha /= 0.7
+  } else {
+    // Check mark.
+    r(x + 1.8, y + 4, 1.4, 1.4)
+    r(x + 3, y + 5.2, 1.4, 1.4)
+    r(x + 4.2, y + 4, 1.4, 1.4)
+    r(x + 5.4, y + 2.8, 1.4, 1.4)
+  }
+}
+
+function drawNameplate(c, actor, status, pal, P, maxW, t) {
+  const occ = actor.occ
+  const isBot = occ.kind === 'bot'
+  const style = PLATE_STYLE[status] ?? PLATE_STYLE.idle
+  const font = `${isBot ? 700 : 600} 8.5px ui-sans-serif, system-ui, "Segoe UI", sans-serif`
+  c.font = font
+  const ICON = 9
+  const label = truncateToWidth(c, occ.name, Math.max(20, maxW - ICON - 9))
+  const textW = c.measureText(label).width
+  const w = Math.round(ICON + textW + 9)
+  const h = 15
+  const x = Math.round(actor.x * P - w / 2)
+  const y = Math.round(actor.y * P - 1)
+
+  roundRect(c, x + 0.5, y + 0.5, w - 1, h - 1, 3)
+  c.fillStyle = pal.pillBg
+  c.fill()
+  c.strokeStyle = isBot ? pal.plateBotBorder : pal.pillBorder
+  c.lineWidth = 1
+  c.stroke()
+
+  // Status icon
+  roundRect(c, x + 2, y + 2, ICON, 8, 2)
+  c.fillStyle = style.fill
+  c.fill()
+  drawPlateIcon(c, status, x + 2, y + 2, t, actor.animSeed)
+
+  // Name
+  c.font = font
+  c.fillStyle = isBot ? pal.plateBotText : pal.pillText
+  c.fillText(label, x + ICON + 5, y + 6.5)
+
+  // Status bar: a moving cast-bar shine while working, a blink while waiting on you.
+  const bx = x + 2
+  const by = y + h - 4
+  const bw = w - 4
+  c.fillStyle = pal.plateTrack
+  c.fillRect(bx, by, bw, 2)
+  if (status === 'idle') return
+  const base = c.globalAlpha
+  if (status === 'attention') c.globalAlpha = base * (0.55 + 0.45 * Math.abs(Math.sin(t * 4)))
+  else if (status === 'break') c.globalAlpha = base * (0.7 + 0.3 * Math.sin(t * 1.2))
+  c.fillStyle = style.fill
+  c.fillRect(bx, by, bw, 2)
+  if (status === 'working') {
+    const span = bw + 10
+    const hx = bx - 10 + ((t * 28 + actor.animSeed * 13) % span)
+    c.fillStyle = style.hi
+    c.fillRect(Math.max(bx, hx), by, Math.max(0, Math.min(hx + 8, bx + bw) - Math.max(bx, hx)), 2)
+  }
+  c.globalAlpha = base
+}
+
 function roundRect(c, x, y, w, h, r) {
   c.beginPath()
   c.moveTo(x + r, y)
@@ -65,6 +167,12 @@ export class OfficeScene {
   }
 
   /** Filters only dim characters; nobody moves or changes desk. */
+  /** Widest a nameplate may be: its desk cell, or a fixed width away from the desks. */
+  plateMaxWidth(actor) {
+    const spot = this.layout ? deskSpot(this.layout, actor.occ.teamId, actor.occ.slot) : null
+    return spot ? (spot.desk.w - 2) * PIXEL_SCALE : 110
+  }
+
   setFilter(matches) {
     this.matches = matches
   }
@@ -655,30 +763,14 @@ export class OfficeScene {
     }
     c.globalAlpha = 1
 
-    // Worker name pills (bots are named by their pod sign)
+    // Game-style nameplates under every character: status icon, name (bots in gold) and a status bar.
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
-    c.font = '600 8.5px ui-sans-serif, system-ui, "Segoe UI", sans-serif'
-    c.textAlign = 'center'
     c.textBaseline = 'middle'
+    c.textAlign = 'left'
     const P = PIXEL_SCALE
     for (const a of actors) {
-      if (a.occ.kind !== 'worker' || a.waypoints.length > 0 || a.destKey !== 'desk') continue
-      const spot = deskSpot(L, a.occ.teamId, a.occ.slot)
-      if (!spot) continue
       c.globalAlpha = this.matches(a.occ) ? 1 : 0.3
-      const maxW = (spot.desk.w - 2) * P - 8
-      const label = truncateToWidth(c, a.occ.name, maxW)
-      const w = c.measureText(label).width + 8
-      const x = a.x * P - w / 2
-      const y = (a.y + 1) * P
-      roundRect(c, x, y, w, 12, 3)
-      c.fillStyle = pal.pillBg
-      c.fill()
-      c.strokeStyle = pal.pillBorder
-      c.lineWidth = 1
-      c.stroke()
-      c.fillStyle = pal.pillText
-      c.fillText(label, a.x * P, y + 6.5)
+      drawNameplate(c, a, plateStatus(a), pal, P, this.plateMaxWidth(a), t)
     }
     c.globalAlpha = 1
   }

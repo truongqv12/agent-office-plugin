@@ -86,6 +86,9 @@ export const PALETTES = {
     pillBg: 'rgba(17, 22, 34, 0.9)',
     pillBorder: 'rgba(148, 163, 184, 0.32)',
     pillText: '#e2e8f0',
+    plateBotText: '#fcd34d',
+    plateBotBorder: 'rgba(252, 211, 77, 0.6)',
+    plateTrack: 'rgba(148, 163, 184, 0.22)',
     hoverRing: '#f8fafc',
     zzz: '148, 163, 184'
   },
@@ -141,6 +144,9 @@ export const PALETTES = {
     pillBg: 'rgba(255, 255, 255, 0.95)',
     pillBorder: 'rgba(31, 36, 48, 0.2)',
     pillText: '#1e2430',
+    plateBotText: '#92400e',
+    plateBotBorder: 'rgba(180, 83, 9, 0.55)',
+    plateTrack: 'rgba(31, 36, 48, 0.12)',
     hoverRing: '#1e2430',
     zzz: '71, 85, 105'
   }
