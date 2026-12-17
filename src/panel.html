@@ -30,6 +30,9 @@
               <button id="btn-view-list" class="seg-btn" role="tab" aria-selected="false" data-view="list">
                 Danh sách
               </button>
+              <button id="btn-view-kanban" class="seg-btn" role="tab" aria-selected="false" data-view="kanban">
+                Kanban<span id="kanban-badge" class="seg-badge hidden" title="Item đang cần bạn"></span>
+              </button>
               <button id="btn-view-honors" class="seg-btn" role="tab" aria-selected="false" data-view="honors">
                 Vinh danh
               </button>
@@ -104,6 +107,7 @@
         </div>
 
         <div id="list-view" class="list-view hidden" role="list" aria-label="Danh sách agent"></div>
+        <div id="kanban-view" class="kanban-view hidden" aria-label="Kanban item của bot"></div>
         <div id="honors-view" class="list-view honors-view hidden" aria-label="Bảng vinh danh"></div>
 
         <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
