@@ -13,6 +13,7 @@ An Orca right-sidebar plugin that shows your Orca bots and the workers they disp
 
 - Team pods with name signs, a window wall whose sky follows the time of day, a wall clock, a glass meeting room with a whiteboard of live counts, a coffee bar and sofa lounge, plants and the entrance door.
 - Working characters type at a live monitor, characters waiting on you stand and wave with `!`, idle bots doze at their desk and take short, deterministic coffee or meeting breaks.
+- Every character wears a game-style nameplate: a status icon and bar in the header chips' colours (green working, amber waiting on you, grey idle, brown on a break, blue leaving), and its name, in gold for bots and white for workers.
 - The room is painted once into an offscreen layer; each frame only draws monitors, the clock and characters, at 12 fps when nobody moves and 30 fps while someone walks. Nothing renders while another tab is shown.
 - `Danh sách` lists everyone grouped by team; `Demo` shows a labelled sample office.
 
