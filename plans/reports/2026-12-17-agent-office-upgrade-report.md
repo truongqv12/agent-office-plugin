@@ -20,14 +20,14 @@ Commit: `347a696` (worker), `f809610` (panel), `bd81d38` (docs). Chưa push, ch�
 
 ## Kết luận về token
 
-- Nguồn duy nhất đáng tin: `agent.listSessions` của Orca (trường `totalTokens`, cần quyền `history:read`). Việc hoàn thành lấy từ `orca bot work list`.
-- Claude: có số liệu (68/90 phiên trong 200 phiên gần nhất). Codex: một phần (12/22). Copilot: 1/2.
-- Antigravity: **không có số liệu**; Orca ghi `totalTokens = 0` cho mọi phiên (0/86). File `.db` của Antigravity có khối protobuf giống usage nhưng không có tài liệu, không kiểm chứng được nên không dùng.
-- Chỗ thiếu số hiển thị "không có số liệu" kèm lý do. Không ước lượng, không dữ liệu giả. Bảng vinh danh chỉ đọc 1 lần 200 phiên gần nhất (khoảng 6–7 giây, cache 60 giây).
+- Claude, Codex, Copilot: `agent.listSessions` của Orca (trường `totalTokens`, cần quyền `history:read`). Việc hoàn thành lấy từ `orca bot work list`.
+- Antigravity: Orca ghi `totalTokens = 0` cho mọi phiên, nên đây là lý do bảng gần như toàn "không có số liệu" (các bot đứng đầu đều chạy Antigravity). Đã sửa: đọc file hội thoại của chính Antigravity, `<userData>/agy-sessions/<hash>/conversations/<sessionId>.db` (tên file = `sessionId` của Orca), chỉ đọc bằng `node:sqlite`. Mỗi dòng `gen_metadata` là một lần gọi model; protobuf trường 1.4 có input chưa cache (2), output (3 = thinking 9 + response 10, đúng ở 3468/3468 dòng) và cache read (5). Cộng 2 + 3 + 5, cùng cách Orca tính Claude (một phiên Claude 122 triệu token do cộng cả cache đọc lại mỗi lượt).
+- Độ phủ trong 200 phiên gần nhất: Antigravity 85/91 (6 phiên không còn file), Claude 63/85, Codex 12/22, Copilot 1/2.
+- Chỗ thiếu số hiển thị "không có số liệu" kèm lý do. Không ước lượng, không dữ liệu giả. Bảng vinh danh đọc 1 lần 200 phiên gần nhất cộng các file Antigravity (khoảng 6 giây, cache 60 giây).
 
 ## Kiểm tra
 
-- `tsc --noEmit` sạch; `orca plugin test` 11/11 pass; `validate` và `check` không lỗi.
+- `tsc --noEmit` sạch; `orca plugin test` 14/14 pass; `validate` và `check` không lỗi.
 - Chạy thật bằng dev plugin `local.agent-office` (bản cài `truongqv12.agent-office` không bị động tới).
 - Ảnh: `docs/screenshots/before-office.png`, `after-office.png`, `after-office-lobby.png`, `after-honors.png`.
 

@@ -19,8 +19,9 @@ An Orca right-sidebar plugin that shows your Orca bots and the workers they disp
 ## Honor board (`Vinh danh`)
 
 - **Finished work** comes from `orca bot work list --bot <name> --json` (items in state `completed`), with the worker that did it and its PR.
-- **Tokens** come only from Orca's session history, `agent.listSessions` (`totalTokens`), read once for Orca's 200 most recent sessions. A work item is matched to its session by title, else by start time in the same workspace. A bot's total includes the sessions of workers it dispatched.
-- **No estimates.** When Orca recorded no count, the board says `không có số liệu` and why: Orca records `totalTokens = 0` for every Antigravity session, and some Claude, Codex and Copilot sessions also have no count. A coverage section shows, per agent, how many sessions have a count.
+- **Tokens** come from Orca's session history, `agent.listSessions` (`totalTokens`), read once for Orca's 200 most recent sessions. A work item is matched to its session by title, else by start time in the same workspace. A bot's total includes the sessions of workers it dispatched.
+- **Antigravity.** Orca records `totalTokens = 0` for every Antigravity session, so the board reads Antigravity's own usage records instead: one conversation database per session at `<Orca userData>/agy-sessions/<hash>/conversations/<sessionId>.db` (`ORCA_USER_DATA_PATH`), opened read-only with `node:sqlite`. Each `gen_metadata` row is one model call; the board adds its uncached input, output and cache-read tokens, the way Orca counts Claude sessions. See `src/antigravity-usage.ts` for the field layout.
+- **No estimates.** When no count was recorded, the board says `không có số liệu` and why (no matching session, an Antigravity session with no database, or a Claude, Codex or Copilot session Orca did not count). A coverage section shows, per agent, how many sessions have a count.
 - Workspaces no bot dispatched (for example your own checkout) rank separately and are not listed as finished work.
 
 ## Capabilities
@@ -31,7 +32,7 @@ An Orca right-sidebar plugin that shows your Orca bots and the workers they disp
 - `history:read`: read Orca's session history for token counts (`agent.listSessions`).
 - `storage:own`: remember each bot's pod across restarts.
 
-The worker also runs the Orca CLI that ships with Orca (`<resources>/bin/orca`) for `orca worktree ps` and `orca bot work list`. Without it, workers still show (in project pods) and the honor board lists finished sessions only.
+The worker also reads Antigravity's conversation databases under Orca's userData folder (read-only, for token counts) and runs the Orca CLI that ships with Orca (`<resources>/bin/orca`) for `orca worktree ps` and `orca bot work list`. Without it, workers still show (in project pods) and the honor board lists finished sessions only.
 
 ## Verify and install
 
