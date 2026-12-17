@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-office",
   "name": "Agent Office",
-  "version": "0.2.0",
-  "description": "Live 2D pixel art office for Orca: one character per bot, workers at their bot desk while they run, and an honor board of finished work with recorded token use.",
+  "version": "0.3.0",
+  "description": "Live 2D pixel art office for Orca: one character per bot, workers at their bot desk while they run, a read-only Kanban of bot items, and an honor board of finished work with recorded token use.",
   "engines": {
     "orca": ">=1.4.260"
   },
@@ -18,6 +18,15 @@
         "icon": "bot",
         "entry": "src/panel.html",
         "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "kanban-needs-you",
+        "text": "Cần bạn: …",
+        "icon": "bell",
+        "tone": "neutral",
+        "tooltip": "Item của bot đang cần bạn (Agent Office Kanban)"
       }
     ],
     "events": [

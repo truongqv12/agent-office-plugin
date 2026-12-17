@@ -1,14 +1,23 @@
 // Agent Office worker: builds a deduplicated office roster (one character per bot, one per running
-// worker), keeps seats stable by identity, serves the honor board, handles click-to-focus, and
-// broadcasts debounced live snapshots when workspaces or agent states change.
+// worker), keeps seats stable by identity, serves the honor board and the Kanban of bot items,
+// handles click-to-focus, and broadcasts debounced live snapshots when workspaces or agent states
+// change. The Kanban is polled from the Orca CLI and shown in the status bar as items needing you.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { HonorBoard, OfficeFocusInput, OfficeFocusResult, OfficeSnapshot } from './protocol'
+import type {
+  HonorBoard,
+  KanbanBoard,
+  KanbanItemDetail,
+  OfficeFocusInput,
+  OfficeFocusResult,
+  OfficeSnapshot
+} from './protocol'
 import {
   botHomeSlug,
   buildRoster,
   isBotWorkspace,
+  normalizePath,
   shouldQueryAgents,
   type AgentListRow,
   type BotInfo,
@@ -25,6 +34,7 @@ import {
 } from './orca-cli'
 import { buildHonorBoard, type AgentSession, type HonorBot } from './honor-board'
 import { createAntigravityTokenReader, type AntigravityTokenReader } from './antigravity-usage'
+import { KanbanPoller, boardSignature, mapLimit, parseItemDetail } from './kanban'
 export { mapAgentStateToActivity, mapWorkspaceStateToActivity } from './office-roster'
 
 const MAX_AGENT_QUERIES = 40
@@ -38,6 +48,14 @@ const HONORS_TTL_MS = 60_000
 const SESSION_WINDOW = 200
 const CLI_CONCURRENCY = 3
 const SEATS_STORAGE_KEY = 'agentOffice.seats.v1'
+/** Bot items have no host event, so the Kanban polls the CLI this often. */
+const DEFAULT_KANBAN_POLL_MS = 15_000
+/** An agent status change pulls the next poll this close, but never sooner than the gap below. */
+const KANBAN_EARLY_DELAY_MS = 2_000
+const KANBAN_MIN_GAP_MS = 5_000
+const KANBAN_FIRST_POLL_MS = 1_500
+const KANBAN_DISPATCH_LOOKUPS = 6
+export const KANBAN_STATUS_ITEM = 'kanban-needs-you'
 
 export type BotInfoReader = (botHomePath: string) => Promise<BotInfo | null | undefined>
 
@@ -59,6 +77,15 @@ let seats: SeatRegistry | null = null
 let honorsCache: { at: number; board: HonorBoard } | null = null
 let honorsInFlight: Promise<HonorBoard> | null = null
 
+let kanbanPollMs = DEFAULT_KANBAN_POLL_MS
+let kanbanPoller: KanbanPoller | null = null
+let kanbanTimer: ReturnType<typeof setTimeout> | null = null
+let kanbanDueAt = 0
+let kanbanDirty = false
+let kanbanLastPollAt = 0
+let kanbanSignature: string | null = null
+let kanbanStatusText: string | null = null
+
 export function setRefreshDebounceMs(ms: number): void {
   refreshDebounceMs = Math.max(0, ms)
 }
@@ -74,6 +101,11 @@ export function setCliRunner(runner: CliRunner | null | undefined): void {
 /** Replaces how Antigravity's own usage records are read; `undefined` restores the default. */
 export function setAntigravityTokenReader(reader: AntigravityTokenReader | undefined): void {
   antigravityReader = reader ?? null
+}
+
+/** How often the Kanban polls; 0 turns automatic polling off (tests drive `pollKanbanNow`). */
+export function setKanbanPollMs(ms: number): void {
+  kanbanPollMs = Math.max(0, ms)
 }
 
 export function setBotInfoReader(reader: BotInfoReader | undefined): void {
@@ -302,20 +334,6 @@ export async function buildOfficeSnapshot(orca: OrcaWorkerApi): Promise<OfficeSn
   }
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next
-      next += 1
-      out[i] = await fn(items[i])
-    }
-  })
-  await Promise.all(workers)
-  return out
-}
-
 /** Orca's most recent sessions across every workspace, newest first, in a single call. */
 async function fetchSessions(
   orca: OrcaWorkerApi
@@ -521,6 +539,148 @@ export async function flushPendingRefresh(): Promise<void> {
   }
 }
 
+// ---------- Kanban ----------
+
+function kanban(): KanbanPoller {
+  if (!kanbanPoller) {
+    kanbanPoller = new KanbanPoller({ cli, log: (msg) => activeOrca?.log(msg) })
+  }
+  return kanbanPoller
+}
+
+async function updateKanbanStatusBar(orca: OrcaWorkerApi, board: KanbanBoard): Promise<void> {
+  if (!orca.host.has('statusBar.update')) return
+  const needs = board.cards.filter((c) => c.column === 'needs_you')
+  let update: { id: string; text: string; tone: 'neutral' | 'warning'; tooltip: string }
+  if (board.source === 'unavailable') {
+    update = {
+      id: KANBAN_STATUS_ITEM,
+      text: 'Cần bạn: ?',
+      tone: 'neutral',
+      tooltip: `Agent Office không đọc được item của bot${board.error ? `: ${board.error}` : ''}`
+    }
+  } else {
+    const lines = needs.slice(0, 5).map((c) => `#${c.number} ${c.botName}: ${c.title}`)
+    if (needs.length > lines.length) lines.push(`… và ${needs.length - lines.length} item khác`)
+    update = {
+      id: KANBAN_STATUS_ITEM,
+      text: `Cần bạn: ${needs.length}`,
+      tone: needs.length > 0 ? 'warning' : 'neutral',
+      tooltip: needs.length > 0 ? `Item của bot cần bạn\n${lines.join('\n')}` : 'Không item nào của bot đang cần bạn'
+    }
+  }
+  const key = JSON.stringify(update)
+  if (key === kanbanStatusText) return
+  try {
+    await orca.host.call('statusBar.update', update)
+    kanbanStatusText = key
+  } catch (err) {
+    orca.log(`statusBar.update failed: ${String(err)}`)
+  }
+}
+
+/** Posts the board to open panels only when it changed, and keeps the status bar in step. */
+async function publishKanban(orca: OrcaWorkerApi, board: KanbanBoard): Promise<void> {
+  if (activeOrca !== orca) return
+  const sig = boardSignature(board)
+  if (sig !== kanbanSignature) {
+    kanbanSignature = sig
+    orca.panels.post('kanban.updated', board)
+  }
+  await updateKanbanStatusBar(orca, board)
+}
+
+/** Reads the board now (joining a read already running) and publishes it. */
+export async function pollKanbanNow(): Promise<KanbanBoard | null> {
+  const orca = activeOrca
+  if (!orca) return null
+  const board = await kanban().poll()
+  kanbanLastPollAt = Date.now()
+  await publishKanban(orca, board)
+  return board
+}
+
+/** Runs the next poll after `delay`, unless one is already due sooner. */
+function scheduleKanbanPoll(orca: OrcaWorkerApi, delay: number): void {
+  if (kanbanPollMs === 0 || activeOrca !== orca) return
+  const due = Date.now() + delay
+  if (kanbanTimer !== null) {
+    if (kanbanDueAt <= due) return
+    clearTimeout(kanbanTimer)
+  }
+  kanbanDueAt = due
+  kanbanTimer = setTimeout(() => {
+    kanbanTimer = null
+    void runScheduledKanbanPoll(orca)
+  }, delay)
+  ;(kanbanTimer as { unref?: () => void }).unref?.()
+}
+
+async function runScheduledKanbanPoll(orca: OrcaWorkerApi): Promise<void> {
+  kanbanDirty = false
+  try {
+    await pollKanbanNow()
+  } catch (err) {
+    orca.log(`Kanban poll failed: ${String(err)}`)
+  } finally {
+    scheduleKanbanPoll(orca, kanbanDirty ? KANBAN_EARLY_DELAY_MS : kanbanPollMs)
+  }
+}
+
+/** Agents changing state often means an item moved: poll soon, but not back to back. */
+function nudgeKanban(orca: OrcaWorkerApi): void {
+  if (kanbanPollMs === 0) return
+  if (kanbanPoller?.polling) {
+    kanbanDirty = true
+    return
+  }
+  const gap = kanbanLastPollAt + KANBAN_MIN_GAP_MS - Date.now()
+  scheduleKanbanPoll(orca, Math.max(KANBAN_EARLY_DELAY_MS, gap))
+}
+
+async function getKanbanBoard(orca: OrcaWorkerApi, force: boolean): Promise<KanbanBoard> {
+  const current = kanban().current
+  if (current && !force) return current
+  return (await pollKanbanNow()) ?? kanban().poll()
+}
+
+/** `orca orchestration worker-show`: the workspace a dispatched worker ran in, as an Orca workspace id. */
+async function resolveDispatchWorkspaces(orca: OrcaWorkerApi, detail: KanbanItemDetail): Promise<void> {
+  const run = cli()
+  const dispatches = detail.links.filter((l) => l.kind === 'dispatch' && l.ref).slice(0, KANBAN_DISPATCH_LOOKUPS)
+  if (!run || dispatches.length === 0) return
+  let byPath: Map<string, string>
+  try {
+    const { workspaces } = await listAllWorkspaces(orca)
+    byPath = new Map(workspaces.map((ws) => [normalizePath(ws.path), ws.id]))
+  } catch {
+    return
+  }
+  await mapLimit(dispatches, CLI_CONCURRENCY, async (link) => {
+    if (link.kind !== 'dispatch' || !link.ref) return
+    try {
+      const res = (await run(['orchestration', 'worker-show', '--dispatch', link.ref])) as { workspace?: unknown } | null
+      const ws = typeof res?.workspace === 'string' ? res.workspace : ''
+      // A worktree id is `<repo id>::<path>`; a folder workspace may be its path alone.
+      const path = ws.includes('::') ? ws.slice(ws.lastIndexOf('::') + 2) : ws
+      if (path) link.workspaceId = byPath.get(normalizePath(path)) ?? null
+    } catch {
+      // Unknown dispatch (cleaned up, or another computer's): no workspace to open.
+    }
+  })
+}
+
+async function getKanbanItem(orca: OrcaWorkerApi, input: { number: number } | undefined): Promise<KanbanItemDetail> {
+  const n = Number(input?.number)
+  if (!Number.isInteger(n) || n <= 0) throw new Error('Missing item number')
+  const run = cli()
+  if (!run) throw new Error('Orca CLI is not available')
+  const detail = parseItemDetail(await run(['bot', 'item', 'show', String(n)]), Date.now())
+  if (!detail) throw new Error(`Item #${n} could not be read`)
+  await resolveDispatchWorkspaces(orca, detail)
+  return detail
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   activeOrca = orca
   cachedFocusedWorkspaceId = null
@@ -528,15 +688,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   seats = null
   honorsCache = null
   disposables = []
+  kanbanPoller = null
+  kanbanSignature = null
+  kanbanStatusText = null
+  kanbanDirty = false
+  kanbanLastPollAt = 0
 
   disposables.push(orca.panels.handle('office.snapshot', async () => buildOfficeSnapshot(orca)))
   disposables.push(orca.panels.handle('office.focus', async (input) => handleFocus(orca, input)))
   disposables.push(orca.panels.handle('office.honors', async (input) => getHonors(orca, Boolean(input?.force))))
+  disposables.push(orca.panels.handle('kanban.board', async (input) => getKanbanBoard(orca, Boolean(input?.force))))
+  disposables.push(orca.panels.handle('kanban.item', async (input) => getKanbanItem(orca, input)))
 
   disposables.push(
     orca.events.on('agent.status.changed', () => {
       honorsCache = null
       scheduleSnapshotBroadcast(orca)
+      nudgeKanban(orca)
     })
   )
 
@@ -555,6 +723,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       scheduleSnapshotBroadcast(orca)
     })
   )
+
+  // The status bar item keeps this worker running, so the Kanban stays current with no panel open.
+  scheduleKanbanPoll(orca, KANBAN_FIRST_POLL_MS)
 }
 
 export function deactivate(): void {
@@ -562,6 +733,11 @@ export function deactivate(): void {
     clearTimeout(refreshTimer)
     refreshTimer = null
   }
+  if (kanbanTimer !== null) {
+    clearTimeout(kanbanTimer)
+    kanbanTimer = null
+  }
+  kanbanPoller = null
   refreshQueued = false
   activeOrca = null
   cachedFocusedWorkspaceId = null

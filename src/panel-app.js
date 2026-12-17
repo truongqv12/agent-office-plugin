@@ -1,7 +1,9 @@
-// Agent Office panel: wires the office scene, the team list and the honor board to the worker.
+// Agent Office panel: wires the office scene, the team list, the Kanban of bot items and the honor
+// board to the worker.
 import { OfficeScene } from './panel/office-scene.js'
 import { appearanceFor, drawCharacterSprite } from './panel/sprites.js'
 import { renderHonors } from './panel/honors-view.js'
+import { renderKanban } from './panel/kanban-view.js'
 import { createDemoSnapshot } from './panel/demo.js'
 
 const EMPTY_SNAPSHOT = {
@@ -27,6 +29,16 @@ const state = {
   theme: detectTheme(),
   honors: { status: bridge ? 'loading' : 'offline', board: null, error: null },
   honorsInFlight: false,
+  kanban: {
+    status: bridge ? 'loading' : 'offline',
+    board: null,
+    error: null,
+    /** Bot ids picked in the filter; empty means every bot. */
+    selected: new Set(),
+    detail: null,
+    boardScroll: null
+  },
+  kanbanInFlight: false,
   toastTimer: null
 }
 
@@ -35,6 +47,7 @@ const elCanvas = $('office-canvas')
 const elOfficeView = $('office-view')
 const elListView = $('list-view')
 const elHonorsView = $('honors-view')
+const elKanbanView = $('kanban-view')
 const elOfficeControls = $('office-controls')
 const elEmpty = $('empty-overlay')
 const elTooltip = $('tooltip')
@@ -116,10 +129,12 @@ function updateHud(snap) {
   $('demo-banner').classList.toggle('hidden', !state.demoMode)
   btnDemo.classList.toggle('active', state.demoMode)
   btnDemo.setAttribute('aria-pressed', String(state.demoMode))
-  elOfficeControls.classList.toggle('hidden', state.view === 'honors')
+  elOfficeControls.classList.toggle('hidden', state.view === 'honors' || state.view === 'kanban')
   elOfficeView.classList.toggle('hidden', state.view !== 'office')
   elListView.classList.toggle('hidden', state.view !== 'list')
+  elKanbanView.classList.toggle('hidden', state.view !== 'kanban')
   elHonorsView.classList.toggle('hidden', state.view !== 'honors')
+  updateKanbanBadge()
 
   const empty = state.view === 'office' && snap.occupants.length === 0
   elEmpty.classList.toggle('hidden', !empty)
@@ -147,6 +162,127 @@ function render() {
   updateHud(snap)
   if (state.view === 'list') renderList(snap)
   if (state.view === 'honors') renderHonors(elHonorsView, state.demoMode ? { status: 'demo' } : state.honors)
+  if (state.view === 'kanban') renderKanbanView()
+}
+
+// ---------- Kanban ----------
+
+function updateKanbanBadge() {
+  const badge = $('kanban-badge')
+  const n = state.demoMode ? 0 : state.kanban.board?.counts?.needs_you ?? 0
+  badge.textContent = String(n)
+  badge.classList.toggle('hidden', n === 0)
+  badge.title = `${n} item đang cần bạn`
+}
+
+const kanbanHandlers = {
+  onToggleBot(id) {
+    const sel = state.kanban.selected
+    if (sel.has(id)) sel.delete(id)
+    else sel.add(id)
+    renderKanbanView()
+  },
+  onClearFilter() {
+    state.kanban.selected.clear()
+    renderKanbanView()
+  },
+  onOpenCard(number) {
+    state.kanban.detail = { number, status: 'loading', data: null, error: null }
+    renderKanbanView()
+    void fetchKanbanItem(number)
+  },
+  onCloseDetail() {
+    state.kanban.detail = null
+    renderKanbanView()
+  },
+  onOpenUrl(url) {
+    void openExternal(url)
+  },
+  onOpenWorkspace(workspaceId, name) {
+    void openWorkspace(workspaceId, name)
+  }
+}
+
+function renderKanbanView() {
+  const model = state.demoMode ? { ...state.kanban, status: 'demo' } : state.kanban
+  renderKanban(elKanbanView, model, kanbanHandlers)
+}
+
+function applyKanbanBoard(board) {
+  if (!board || !Array.isArray(board.cards)) return
+  const before = state.kanban.board
+  state.kanban.board = board
+  state.kanban.status = 'ready'
+  state.kanban.error = null
+  // Drop filter picks for bots that no longer have items, so nothing stays hidden by a stale pick.
+  const present = new Set(board.cards.map((c) => c.botId))
+  for (const id of [...state.kanban.selected]) if (!present.has(id)) state.kanban.selected.delete(id)
+  // An open item that changed is read again so its activity stays current.
+  const d = state.kanban.detail
+  if (d && d.status !== 'loading') {
+    const was = before?.cards.find((c) => c.number === d.number)
+    const now = board.cards.find((c) => c.number === d.number)
+    if (now && (!was || was.lastEventId !== now.lastEventId || was.status !== now.status)) void fetchKanbanItem(d.number)
+  }
+  updateKanbanBadge()
+  if (state.view === 'kanban') renderKanbanView()
+}
+
+async function fetchKanban(force) {
+  if (!bridge || state.kanbanInFlight) return
+  state.kanbanInFlight = true
+  if (force) btnRefresh.classList.add('spinning')
+  try {
+    applyKanbanBoard(await bridge.request('kanban.board', force ? { force: true } : undefined))
+  } catch (err) {
+    state.kanban.status = 'error'
+    state.kanban.error = err?.message || String(err)
+    if (state.view === 'kanban') renderKanbanView()
+  } finally {
+    state.kanbanInFlight = false
+    btnRefresh.classList.remove('spinning')
+  }
+}
+
+async function fetchKanbanItem(number) {
+  if (!bridge) return
+  try {
+    const data = await bridge.request('kanban.item', { number })
+    const d = state.kanban.detail
+    if (!d || d.number !== number) return
+    state.kanban.detail = { number, status: 'ready', data, error: null }
+  } catch (err) {
+    const d = state.kanban.detail
+    if (!d || d.number !== number) return
+    state.kanban.detail = { ...d, status: 'error', error: err?.message || String(err) }
+  }
+  if (state.view === 'kanban') renderKanbanView()
+}
+
+/** Only http(s) links reach the browser; Orca asks before opening a host it has not allowed. */
+async function openExternal(url) {
+  if (!/^https?:\/\//i.test(url || '')) return
+  const shell = window.orca?.shell
+  if (!shell?.openExternal) {
+    showToast('Orca này không mở được liên kết ngoài')
+    return
+  }
+  try {
+    const res = await shell.openExternal(url)
+    if (res && res.opened === false) showToast('Đã huỷ mở liên kết')
+  } catch (err) {
+    showToast(`Không mở được liên kết: ${err?.message || String(err)}`)
+  }
+}
+
+async function openWorkspace(workspaceId, name) {
+  if (!bridge) return
+  try {
+    const res = await bridge.request('office.focus', { workspaceId })
+    showToast(res?.ok ? `Đã mở ${name}` : res?.error || `Không mở được ${name}`)
+  } catch (err) {
+    showToast(`Không mở được: ${err?.message || String(err)}`)
+  }
 }
 
 function miniAvatar(occ) {
@@ -401,6 +537,7 @@ for (const b of viewButtons) {
     elTooltip.classList.add('hidden')
     render()
     if (state.view === 'honors' && !state.demoMode) void fetchHonors(false)
+    if (state.view === 'kanban' && !state.demoMode) void fetchKanban(false)
   })
 }
 
@@ -418,7 +555,11 @@ $('btn-empty-demo').addEventListener('click', () => setDemoMode(true))
 $('btn-empty-refresh').addEventListener('click', () => void fetchSnapshot(true))
 btnRefresh.addEventListener('click', () => {
   if (state.view === 'honors') void fetchHonors(true)
-  else void fetchSnapshot(true)
+  else if (state.view === 'kanban') {
+    void fetchKanban(true)
+    const d = state.kanban.detail
+    if (d) void fetchKanbanItem(d.number)
+  } else void fetchSnapshot(true)
 })
 
 elCanvas.addEventListener('mousemove', (ev) => {
@@ -468,11 +609,13 @@ if (bridge?.on) {
     state.loaded = true
     if (!state.demoMode) applySnapshot(animate)
   })
+  bridge.on('kanban.updated', (board) => applyKanbanBoard(board))
 }
 
-// Relative times in the list and honor board; no host calls.
+// Relative times in the list, the Kanban and the honor board; no host calls.
 setInterval(() => {
   if (state.view === 'list') renderList(snapshot())
+  if (state.view === 'kanban') renderKanbanView()
   if (state.view === 'honors') render()
 }, 30_000)
 
@@ -480,3 +623,5 @@ scene.resize(elOfficeView.clientWidth)
 applySnapshot(false)
 render()
 void fetchSnapshot(false)
+// Read once at start so the tab shows how many items need you; the worker pushes changes after.
+void fetchKanban(false)

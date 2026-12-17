@@ -141,6 +141,110 @@ export interface HonorBoard {
   }
 }
 
+/** Kanban columns, in board order; `done` holds only items closed in the last days. */
+export type KanbanColumnId = 'needs_you' | 'planned' | 'in_progress' | 'waiting' | 'done'
+
+export interface KanbanPr {
+  number: number
+  ref: string | null
+  /** Only http(s) URLs; anything else is dropped. */
+  url: string | null
+  state: string | null
+  /** As Orca records it: `pending`, `success`, `failure`… */
+  checks: string | null
+  review: string | null
+  title: string | null
+}
+
+export type KanbanLink =
+  | { kind: 'pr'; ref: string | null; pr: KanbanPr | null }
+  | { kind: 'url'; ref: string | null; url: string | null }
+  | {
+      kind: 'dispatch'
+      ref: string | null
+      title: string | null
+      state: string | null
+      agent: string | null
+      /** Subject of the worker's final report. */
+      report: string | null
+      pr: KanbanPr | null
+      /** The Orca workspace the worker ran in, when it could be matched. */
+      workspaceId: string | null
+    }
+  | { kind: 'automation'; ref: string | null; name: string | null; active: boolean }
+  | { kind: 'other'; ref: string | null; label: string }
+
+/** One bot item as a card. Read-only: the board never changes an item. */
+export interface KanbanCard {
+  uid: string
+  number: number
+  title: string
+  /** Orca's status, normalized (`needs_you`, `in_progress`, …). */
+  status: string
+  column: KanbanColumnId | null
+  /** The bot doing the work: the assignee when it is a bot, else the owner. */
+  botId: string
+  botName: string
+  ownerName: string
+  assigneeKind: 'bot' | 'owner' | null
+  prs: KanbanPr[]
+  waitText: string | null
+  waitAt: number | null
+  hasQuestion: boolean
+  /** When the item entered its current status; null when Orca's records do not say. */
+  statusSince: number | null
+  createdAt: number | null
+  updatedAt: number | null
+  closedAt: number | null
+  lastEventId: string | null
+}
+
+export interface KanbanBoard {
+  generatedAt: number
+  /** `cli`: read from `orca bot item list`; `unavailable`: no bot could be read. */
+  source: 'cli' | 'unavailable'
+  error: string | null
+  /** Bots whose last read failed; their cards are from the read before. */
+  failedBots: string[]
+  doneWindowMs: number
+  cards: KanbanCard[]
+  counts: Record<KanbanColumnId, number>
+  bots: { id: string; name: string; cards: number; ok: boolean }[]
+}
+
+export interface KanbanQuestion {
+  context: string | null
+  questions: { prompt: string; options: { label: string; detail: string | null }[]; recommended: number | null }[]
+}
+
+export interface KanbanEvent {
+  id: string
+  /** `made`, `status`, `commented`, `linked`, `wait_ended`, `edited`… */
+  kind: string
+  at: number | null
+  /** `bot`, `owner` or `orca`. */
+  actor: string | null
+  actorBotId: string | null
+  from: string | null
+  to: string | null
+  text: string | null
+  images: string[]
+}
+
+export interface KanbanItemDetail {
+  card: KanbanCard
+  description: string | null
+  doneMeans: string | null
+  closeNote: string | null
+  /** The open question for the owner, when the item needs you. */
+  question: KanbanQuestion | null
+  links: KanbanLink[]
+  /** Newest first, at most the last 15. */
+  events: KanbanEvent[]
+  eventsTotal: number
+  fetchedAt: number
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Fetches the deduplicated office roster: one character per bot, one per running worker. */
@@ -149,9 +253,15 @@ declare module 'orca' {
     'office.focus': { input: OfficeFocusInput; output: OfficeFocusResult }
     /** Finished work and token use per bot and worker, from Orca's and Antigravity's own records only. */
     'office.honors': { input: { force?: boolean } | undefined; output: HonorBoard }
+    /** The latest Kanban board of bot items; `force` reads the CLI again first. */
+    'kanban.board': { input: { force?: boolean } | undefined; output: KanbanBoard }
+    /** One item with its activity (`orca bot item show`), read fresh. */
+    'kanban.item': { input: { number: number }; output: KanbanItemDetail }
   }
   interface PluginPanelEvents {
     /** Pushed to open Agent Office panels after workspace or agent activity changes. */
     'office.updated': OfficeSnapshot
+    /** Pushed when a poll finds the Kanban board changed. */
+    'kanban.updated': KanbanBoard
   }
 }
